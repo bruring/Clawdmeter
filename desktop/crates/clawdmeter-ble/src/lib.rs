@@ -16,10 +16,12 @@
 //!
 //! * Linux: the device is marked trusted in BlueZ on connect (like
 //!   `bluetoothctl trust`), so BlueZ reconnects it by itself.
-//! * macOS: a connect that fails to encrypt (CoreBluetooth error 15, a bond
-//!   left over from before a reflash or the on-device bond clear) unpairs
-//!   the stale bond with `blueutil` when it is installed, so the next attempt
-//!   re-bonds silently.
+//! * macOS: a stale bond (one left over from before a reflash or the
+//!   on-device bond clear) is unpaired with `blueutil` when it is installed,
+//!   so the next attempt re-bonds silently. It is CoreBluetooth error 14
+//!   (peer removed pairing information), or error 15 (encryption timed out)
+//!   [`STALE_AFTER_TIMEOUTS`] times in a row: one timeout alone also happens
+//!   on a flaky link with a good bond.
 //! * Windows: a bonded device the OS isn't currently connected to is reached
 //!   by address: `CLAWDMETER_BLE_ADDRESS`, the cached address, or the
 //!   address in the Bluetooth PnP table.
@@ -55,6 +57,7 @@ use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use btleplug::api::{
@@ -130,12 +133,14 @@ impl From<btleplug::Error> for LinkError {
 #[derive(Debug, Clone)]
 pub struct AddressCache {
     path: PathBuf,
+    /// Encryption timeouts in a row (macOS), shared by clones.
+    encrypt_timeouts: Arc<AtomicU32>,
 }
 
 impl AddressCache {
     /// Cache at `path` (normally `Paths::ble_address_file()`).
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        AddressCache { path: path.into() }
+        AddressCache { path: path.into(), encrypt_timeouts: Arc::default() }
     }
 
     /// The cached key (MAC on Linux/Windows, CoreBluetooth UUID on macOS).
@@ -159,6 +164,31 @@ impl AddressCache {
             fs::create_dir_all(d)?;
         }
         fs::write(&self.path, format!("{key}\n"))
+    }
+
+    /// Whether a connect that failed with `failure` means the bond is stale:
+    /// a removed pairing at once, an encryption timeout only after
+    /// [`STALE_AFTER_TIMEOUTS`] in a row. Any other outcome (`None` for a
+    /// failure that isn't about the bond, or a connect that worked) restarts
+    /// the count.
+    pub fn stale_bond(&self, failure: Option<BondFailure>) -> bool {
+        match failure {
+            Some(BondFailure::PairingRemoved) => {
+                self.encrypt_timeouts.store(0, Ordering::Relaxed);
+                true
+            }
+            Some(BondFailure::EncryptionTimedOut) => {
+                let n = self.encrypt_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= STALE_AFTER_TIMEOUTS {
+                    self.encrypt_timeouts.store(0, Ordering::Relaxed);
+                }
+                n >= STALE_AFTER_TIMEOUTS
+            }
+            None => {
+                self.encrypt_timeouts.store(0, Ordering::Relaxed);
+                false
+            }
+        }
     }
 
     /// Drop the cache, but only if it still holds `key` (another process may
@@ -366,11 +396,30 @@ pub fn parse_mac(s: &str) -> Option<BDAddr> {
     BDAddr::from_str_delim(s).ok()
 }
 
-/// True when a connect error is macOS's stale-bond failure (CBErrorDomain
-/// code 15, "Failed to encrypt the connection").
-pub fn is_encryption_error(msg: &str) -> bool {
+/// Encryption timeouts in a row that make a macOS bond count as stale.
+pub const STALE_AFTER_TIMEOUTS: u32 = 3;
+
+/// A macOS connect failure that is about the bond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BondFailure {
+    /// CBError 14, "Peer removed pairing information": the board lost its
+    /// keys, so the bond is stale.
+    PairingRemoved,
+    /// CBError 15, "Failed to encrypt the connection, the connection has
+    /// timed out unexpectedly": a stale bond, or just a flaky link.
+    EncryptionTimedOut,
+}
+
+/// The bond failure in a connect error's text, if any.
+pub fn bond_failure(msg: &str) -> Option<BondFailure> {
     let m = msg.to_ascii_lowercase();
-    m.contains("code=15") || m.contains("encrypt")
+    if m.contains("code=14") || m.contains("removed pairing information") {
+        Some(BondFailure::PairingRemoved)
+    } else if m.contains("code=15") || m.contains("encrypt") {
+        Some(BondFailure::EncryptionTimedOut)
+    } else {
+        None
+    }
 }
 
 /// The address of the paired device named `name` in `blueutil --paired`
@@ -492,6 +541,7 @@ impl DeviceLink {
         for cand in connect_order(&cands, cached.as_deref()) {
             match Self::connect(cand.clone(), opts, bluetooth, at.lost_connections).await {
                 Ok(ok) => {
+                    cache.stale_bond(None);
                     if cached.as_deref() != Some(cand.key.as_str()) {
                         let _ = cache.save(&cand.key);
                     }
@@ -504,9 +554,10 @@ impl DeviceLink {
                 }
                 Err(e) => {
                     log::warn!("connect to {} failed: {e}", cand.key);
-                    let stale_bond = cfg!(target_os = "macos") && is_encryption_error(&e.to_string());
+                    let failure = bond_failure(&e.to_string());
+                    let stale_bond = cfg!(target_os = "macos") && cache.stale_bond(failure);
                     if stale_bond {
-                        log::warn!("encryption failed: likely a stale macOS bond; trying to unpair it");
+                        log::warn!("the macOS bond looks stale ({failure:?}); trying to unpair it");
                         let _ = tokio::task::spawn_blocking(macos_unpair_stale_bond).await;
                     }
                     // On macOS the identifier names the bonded board, so a
@@ -1014,9 +1065,24 @@ mod tests {
     // The macOS daemon's stale-bond self-heal (unpair_macos).
     #[test]
     fn stale_bond_helpers() {
-        assert!(is_encryption_error("Error Domain=CBErrorDomain Code=15 \"Failed to encrypt the connection\""));
-        assert!(is_encryption_error("Failed to encrypt"));
-        assert!(!is_encryption_error("timed out during connect"));
+        use BondFailure::*;
+        for (msg, want) in [
+            ("Error Domain=CBErrorDomain Code=15 \"Failed to encrypt the connection\"", Some(EncryptionTimedOut)),
+            ("Failed to encrypt the connection, the connection has timed out unexpectedly.", Some(EncryptionTimedOut)),
+            ("Error Domain=CBErrorDomain Code=14 \"Peer removed pairing information\"", Some(PairingRemoved)),
+            ("timed out during connect", None),
+        ] {
+            assert_eq!(bond_failure(msg), want, "{msg}");
+        }
+        // One encryption timeout on a flaky link keeps the bond; a run of
+        // them, or a removed pairing, doesn't.
+        let c = AddressCache::new("/nonexistent/ble-address");
+        assert!(!c.stale_bond(Some(EncryptionTimedOut)));
+        assert!(!c.stale_bond(None));
+        assert!(!c.stale_bond(Some(EncryptionTimedOut)));
+        assert!(!c.stale_bond(Some(EncryptionTimedOut)));
+        assert!(c.stale_bond(Some(EncryptionTimedOut)));
+        assert!(c.stale_bond(Some(PairingRemoved)));
         let out = "address: 11-22-33-44-55-66, connected (master, -50 dBm), not favourite, paired, name: \"Keyboard\", recent access date: 2026\n\
                    address: 28-84-85-55-5c-3d, not connected, not favourite, paired, name: \"Clawdmeter\", recent access date: 2026\n";
         assert_eq!(blueutil_paired_address(out, "Clawdmeter").as_deref(), Some("28-84-85-55-5c-3d"));
