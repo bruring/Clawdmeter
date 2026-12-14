@@ -413,9 +413,9 @@ pub enum BondFailure {
 /// The bond failure in a connect error's text, if any.
 pub fn bond_failure(msg: &str) -> Option<BondFailure> {
     let m = msg.to_ascii_lowercase();
-    if m.contains("code=14") || m.contains("removed pairing information") {
+    if m.contains("cberrordomain code=14") || m.contains("removed pairing information") {
         Some(BondFailure::PairingRemoved)
-    } else if m.contains("code=15") || m.contains("encrypt") {
+    } else if m.contains("cberrordomain code=15") || m.contains("encrypt") {
         Some(BondFailure::EncryptionTimedOut)
     } else {
         None
@@ -1071,6 +1071,7 @@ mod tests {
             ("Failed to encrypt the connection, the connection has timed out unexpectedly.", Some(EncryptionTimedOut)),
             ("Error Domain=CBErrorDomain Code=14 \"Peer removed pairing information\"", Some(PairingRemoved)),
             ("timed out during connect", None),
+            ("Error Domain=CBATTErrorDomain Code=14 \"Unlikely error\"", None),
         ] {
             assert_eq!(bond_failure(msg), want, "{msg}");
         }
